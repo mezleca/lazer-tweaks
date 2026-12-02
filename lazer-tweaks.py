@@ -4,8 +4,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,8 +22,10 @@ BIN_DIR = Path(os.environ.get("BINDIR") or Path.home() / ".local/bin")
 COMMAND = BIN_DIR / "lazer-tweaks"
 APPIMAGE = DATA_DIR / "osu.AppImage"
 CONFIG = DATA_DIR / "config.cfg"
+GAME_SETTINGS = DATA_HOME / "osu/game.ini"
 DESKTOP = DATA_HOME / "applications/lazertweaks.desktop"
 GITHUB_API = "https://api.github.com/repos/ppy/osu/releases"
+RELEASE_CHECK_TIMEOUT = 30
 DOWNLOAD_CHUNK = 1024 * 1024
 
 def message(text: str) -> None:
@@ -51,21 +55,55 @@ def download(asset: dict) -> None:
         temporary.replace(APPIMAGE)
 
 def detect_channel() -> str:
-    settings = DATA_HOME / "osu/game.ini"
-    if settings.exists():
-        for line in settings.read_text().splitlines():
+    if GAME_SETTINGS.exists():
+        for line in GAME_SETTINGS.read_text(encoding="utf-8-sig").splitlines():
             key, _, value = line.partition("=")
             if key.strip() == "ReleaseStream":
                 channel = value.strip().lower()
                 if channel in ("tachyon", "lazer"):
                     return channel
 
-    raise ValueError("Could not detect the release channel. Use --tachyon or --normal.")
+    raise ValueError("Could not detect the release channel. Use 'repair tachyon' or 'repair normal'.")
+
+def set_channel(channel: str) -> None:
+    if not GAME_SETTINGS.exists():
+        return
+
+    settings = GAME_SETTINGS.resolve()
+    with settings.open(encoding="utf-8", newline="") as source:
+        contents = source.read()
+
+    release_stream = f"ReleaseStream = {channel.title()}"
+    updated, count = re.subn(
+        r"^(\ufeff?)[ \t]*ReleaseStream[ \t]*=[^\r\n]*",
+        rf"\g<1>{release_stream}",
+        contents,
+        flags=re.MULTILINE,
+    )
+    if not count:
+        newline = "\r\n" if "\r\n" in contents else "\n"
+        separator = newline if contents and not contents.endswith("\n") else ""
+        updated = contents + separator + release_stream + newline
+
+    with tempfile.TemporaryDirectory(dir=settings.parent) as directory:
+        temporary = Path(directory) / settings.name
+        temporary.write_text(updated, encoding="utf-8")
+        shutil.copymode(settings, temporary)
+        temporary.replace(settings)
+
+def release_check_timed_out(_signum, _frame) -> None:
+    raise TimeoutError(f"Release check timed out after {RELEASE_CHECK_TIMEOUT} seconds.")
 
 def download_osu(channel: str) -> None:
-    message(f"Detecting latest {channel} release...")
-    with open_url(f"{GITHUB_API}?per_page=100") as response:
-        releases = json.load(response)
+    message(f"Checking for the latest {channel} release...")
+    previous_handler = signal.signal(signal.SIGALRM, release_check_timed_out)
+    try:
+        signal.alarm(RELEASE_CHECK_TIMEOUT)
+        with open_url(f"{GITHUB_API}?per_page=100") as response:
+            releases = json.load(response)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous_handler)
 
     for release in releases:
         if release["draft"] or not release["tag_name"].endswith(f"-{channel}"):
@@ -75,6 +113,7 @@ def download_osu(channel: str) -> None:
             if asset["name"] == "osu.AppImage":
                 message(f"Downloading osu! {release['tag_name']}...")
                 download(asset)
+                set_channel(channel)
                 return
 
     raise ValueError(f"Could not find a {channel} AppImage.")
@@ -170,28 +209,39 @@ def remove() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Install, launch and repair osu!lazer.")
+    commands = parser.add_subparsers(dest="action")
+    other_actions = ("config", "update", "remove")
 
-    actions = parser.add_mutually_exclusive_group()
-    for action in ("install", "repair", "config", "update", "remove"):
-        actions.add_argument(f"--{action}", dest="action", action="store_const", const=action)
+    for action in ("install", "repair"):
+        command = commands.add_parser(action)
+        command.add_argument("channel", choices=("normal", "tachyon"), nargs="?")
+    for action in other_actions:
+        commands.add_parser(action)
 
-    channels = parser.add_mutually_exclusive_group()
-    channels.add_argument("--tachyon", dest="channel", action="store_const", const="tachyon")
-    channels.add_argument("--normal", dest="channel", action="store_const", const="lazer")
+    arguments = sys.argv[1:]
+    if arguments[:1] == ["--install"]:
+        parser.error("Use 'install normal' or 'install tachyon'.")
 
-    parser.add_argument("arguments", nargs=argparse.REMAINDER, help="arguments forwarded to osu!lazer")
-    args = parser.parse_args()
+    if arguments and arguments[0] in ("--repair", "--config", "--update", "--remove"):
+        arguments[0] = arguments[0].removeprefix("--")
+        if arguments[0] == "repair" and arguments[1:] in (["--normal"], ["--tachyon"]):
+            arguments[1] = arguments[1].removeprefix("--")
 
-    if args.channel and args.action not in ("install", "repair"):
-        parser.error("--tachyon and --normal require --install or --repair")
-    if args.arguments and args.action:
-        parser.error("game arguments can only be used when launching")
+    if not arguments or arguments[0] not in ("install", "repair", *other_actions, "-h", "--help"):
+        if arguments[:1] == ["--"]:
+            arguments = arguments[1:]
+        launch(arguments)
+        return
 
-    if args.action == "install":
-        install(args.channel)
-    elif args.action == "repair":
-        download_osu(args.channel or detect_channel())
-        message("Repaired.")
+    args = parser.parse_args(arguments)
+
+    if args.action in ("install", "repair"):
+        channel = "lazer" if args.channel == "normal" else args.channel
+        if args.action == "install":
+            install(channel)
+        else:
+            download_osu(channel or detect_channel())
+            message("Repaired.")
     elif args.action == "config":
         env = read_config()
         command = shlex.split(env["EDITOR"]) + [str(CONFIG)]
@@ -200,11 +250,6 @@ def main() -> None:
         subprocess.run(["git", "-C", str(SOURCE.parent), "pull", "--ff-only"], check=True)
     elif args.action == "remove":
         remove()
-    else:
-        arguments = args.arguments
-        if arguments[:1] == ["--"]:
-            arguments = arguments[1:]
-        launch(arguments)
 
 if __name__ == "__main__":
     try:
