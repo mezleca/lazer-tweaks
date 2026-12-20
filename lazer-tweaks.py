@@ -27,6 +27,8 @@ DESKTOP = DATA_HOME / "applications/lazertweaks.desktop"
 GITHUB_API = "https://api.github.com/repos/ppy/osu/releases"
 RELEASE_CHECK_TIMEOUT = 30
 DOWNLOAD_CHUNK = 1024 * 1024
+BASS_WORKAROUND_REVISION = "37c3e328c8cc7a018234ec78982ea12d3712096a"
+BASS_WORKAROUND_LIBRARIES = ("libbass.so", "libbass_fx.so", "libbassmix.so")
 
 def message(text: str) -> None:
     print(f"[lazer-tweaks] {text}", flush=True)
@@ -180,6 +182,44 @@ def read_config() -> dict[str, str]:
 
     return env
 
+def bass_workaround_app() -> Path:
+    if os.uname().machine != "x86_64":
+        raise ValueError("ENABLE_BASS_WORKAROUND is only supported on Linux x86_64.")
+
+    with APPIMAGE.open("rb") as image:
+        digest = hashlib.file_digest(image, "sha256").hexdigest()
+        cache = DATA_DIR / f"bass-workaround-{BASS_WORKAROUND_REVISION}-{digest}"
+        if not cache.exists():
+            message("Preparing osu!lazer with the BASS 2.4.17.48 workaround...")
+            with tempfile.TemporaryDirectory(dir=DATA_DIR) as directory:
+                subprocess.run(
+                    [f"/proc/self/fd/{image.fileno()}", "--appimage-extract"],
+                    cwd=directory,
+                    pass_fds=(image.fileno(),),
+                    stdout=subprocess.DEVNULL,
+                    check=True,
+                )
+                extracted = Path(directory) / "squashfs-root"
+                native = extracted / "usr/bin"
+                if not (extracted / "AppRun").is_file() or not all((native / name).is_file() for name in BASS_WORKAROUND_LIBRARIES):
+                    raise ValueError("Could not locate the bundled BASS libraries in the AppImage.")
+
+                url = (
+                    f"https://raw.githubusercontent.com/ppy/osu-framework/{BASS_WORKAROUND_REVISION}"
+                    "/osu.Framework.NativeLibs/runtimes/linux-x64/native"
+                )
+                for name in BASS_WORKAROUND_LIBRARIES:
+                    with open_url(f"{url}/{name}") as response, (native / name).open("wb") as library:
+                        shutil.copyfileobj(response, library)
+
+                try:
+                    extracted.rename(cache)
+                except OSError:
+                    if not (cache / "AppRun").is_file():
+                        raise
+
+    return cache / "AppRun"
+
 def launch(arguments: list[str]) -> None:
     if not APPIMAGE.exists():
         install(None)
@@ -188,7 +228,11 @@ def launch(arguments: list[str]) -> None:
 
     env = read_config()
 
-    command = shlex.split(env.get("PRE_LAUNCH_ARGS", "")) + [str(APPIMAGE)] + arguments
+    app = APPIMAGE
+    if env.get("ENABLE_BASS_WORKAROUND") == "1":
+        app = bass_workaround_app()
+
+    command = shlex.split(env.get("PRE_LAUNCH_ARGS", "")) + [str(app)] + arguments
     message("Launching osu!lazer...")
     os.execvpe(command[0], command, env)
 
