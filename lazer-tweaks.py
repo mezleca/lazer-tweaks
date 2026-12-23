@@ -96,7 +96,7 @@ def set_channel(channel: str) -> None:
 def release_check_timed_out(_signum, _frame) -> None:
     raise TimeoutError(f"Release check timed out after {RELEASE_CHECK_TIMEOUT} seconds.")
 
-def download_osu(channel: str) -> None:
+def download_osu(channel: str, *, skip_current: bool = False) -> None:
     message(f"Checking for the latest {channel} release...")
     previous_handler = signal.signal(signal.SIGALRM, release_check_timed_out)
     try:
@@ -112,11 +112,22 @@ def download_osu(channel: str) -> None:
             continue
 
         for asset in release["assets"]:
-            if asset["name"] == "osu.AppImage":
+            if asset["name"] != "osu.AppImage":
+                continue
+
+            current = False
+            if skip_current and APPIMAGE.is_file() and APPIMAGE.stat().st_size == asset["size"]:
+                with APPIMAGE.open("rb") as image:
+                    digest = hashlib.file_digest(image, "sha256").hexdigest()
+                current = f"sha256:{digest}" == asset["digest"]
+
+            if current:
+                message(f"osu! {release['tag_name']} is already installed.")
+            else:
                 message(f"Downloading osu! {release['tag_name']}...")
                 download(asset)
-                set_channel(channel)
-                return
+            set_channel(channel)
+            return
 
     raise ValueError(f"Could not find a {channel} AppImage.")
 
@@ -220,6 +231,34 @@ def bass_workaround_app() -> Path:
 
     return cache / "AppRun"
 
+def update_wrapper() -> None:
+    subprocess.run(["git", "-C", str(SOURCE.parent), "pull", "--ff-only"], check=True)
+
+def update(channel: str | None, *, skip_wrapper: bool) -> None:
+    running = subprocess.run(["pgrep", "-x", "osu!"], stdout=subprocess.DEVNULL)
+    if running.returncode == 0:
+        raise ValueError("close osu bruh")
+    if running.returncode != 1:
+        running.check_returncode()
+
+    if not skip_wrapper:
+        update_wrapper()
+        # rerun with the updated launcher without pulling again
+        command = [sys.executable, str(SOURCE), "update", "--skip-wrapper"]
+        if channel:
+            command.append(channel)
+        os.execv(command[0], command)
+
+    env = read_config()
+    download_osu("lazer" if channel == "normal" else channel or detect_channel(), skip_current=True)
+    current_cache = bass_workaround_app().parent if env.get("ENABLE_BASS_WORKAROUND") == "1" else None
+
+    for cache in DATA_DIR.glob("bass-workaround-*"):
+        if not re.fullmatch(r"bass-workaround-[0-9a-f]{40}-[0-9a-f]{64}", cache.name):
+            continue
+        if cache != current_cache and not cache.is_symlink() and cache.is_dir():
+            shutil.rmtree(cache)
+
 def launch(arguments: list[str]) -> None:
     if not APPIMAGE.exists():
         install(None)
@@ -254,11 +293,14 @@ def remove() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Install, launch and repair osu!lazer.")
     commands = parser.add_subparsers(dest="action")
-    other_actions = ("config", "update", "remove")
+    channel_actions = ("install", "repair", "update")
+    other_actions = ("config", "update-wrapper", "remove")
 
-    for action in ("install", "repair"):
+    for action in channel_actions:
         command = commands.add_parser(action)
         command.add_argument("channel", choices=("normal", "tachyon"), nargs="?")
+        if action == "update":
+            command.add_argument("--skip-wrapper", action="store_true", help="Skip updating lazer-tweaks itself.")
     for action in other_actions:
         commands.add_parser(action)
 
@@ -271,7 +313,7 @@ def main() -> None:
         if arguments[0] == "repair" and arguments[1:] in (["--normal"], ["--tachyon"]):
             arguments[1] = arguments[1].removeprefix("--")
 
-    if not arguments or arguments[0] not in ("install", "repair", *other_actions, "-h", "--help"):
+    if not arguments or arguments[0] not in (*channel_actions, *other_actions, "-h", "--help"):
         if arguments[:1] == ["--"]:
             arguments = arguments[1:]
         launch(arguments)
@@ -291,7 +333,9 @@ def main() -> None:
         command = shlex.split(env["EDITOR"]) + [str(CONFIG)]
         os.execvpe(command[0], command, env)
     elif args.action == "update":
-        subprocess.run(["git", "-C", str(SOURCE.parent), "pull", "--ff-only"], check=True)
+        update(args.channel, skip_wrapper=args.skip_wrapper)
+    elif args.action == "update-wrapper":
+        update_wrapper()
     elif args.action == "remove":
         remove()
 
